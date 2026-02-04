@@ -1,5 +1,6 @@
 import torch
 import torch.nn as nn
+import numpy as np
 from .egcn import EGCN
 from .bond_predictor import BondPredictor
 
@@ -11,83 +12,90 @@ class UEDM(nn.Module):
         self.beta_start = config.get('beta_start', 0.0001)
         self.beta_end = config.get('beta_end', 0.02)
         self.max_nodes = config.get('max_nodes', 50)
-        self.max_pocket_nodes = config.get('max_pocket_nodes', 100)
         self.node_dim = config.get('node_dim', 16)
         
-        # Линейное расписание шума
-        self.betas = torch.linspace(self.beta_start, self.beta_end, self.num_timesteps)
-        self.alphas = 1.0 - self.betas
-        self.alpha_bars = torch.cumprod(self.alphas, dim=0)
+        # Линейное расписание шума (можно улучшить до cosine)
+        betas = torch.linspace(self.beta_start, self.beta_end, self.num_timesteps)
+        alphas = 1.0 - betas
+        alpha_bars = torch.cumprod(alphas, dim=0)
+
+        self.register_buffer('betas', betas)
+        self.register_buffer('alphas', alphas)
+        self.register_buffer('alpha_bars', alpha_bars)
         
         # Компоненты модели
         self.egcn = EGCN(config)
         self.bond_predictor = BondPredictor(config)
         
-        # Модуль для обработки кармана
-        self.pocket_encoder = nn.Sequential(
-            nn.Linear(self.node_dim + 3, self.config['hidden_dim']),
-            nn.ReLU(),
-            nn.Linear(self.config['hidden_dim'], self.config['hidden_dim'])
-        )
-    
     def forward(self, x, coords, pocket_x, pocket_coords, t):
-        pocket_features = torch.cat([pocket_x, pocket_coords], dim=-1)
-        pocket_embed = self.pocket_encoder(pocket_features)
+        # EGCN теперь напрямую обрабатывает карман для лучшей обусловленности
         denoised_x, denoised_coords, edge_index, edge_attr = self.egcn(x, coords, pocket_x, pocket_coords, t)
+
+        # Предсказание связей на основе очищенных признаков и координат
         bond_probs = self.bond_predictor(denoised_x, denoised_coords)
+
         return denoised_x, denoised_coords, bond_probs, edge_index, edge_attr
     
     def add_noise(self, x, coords, t):
-        noise = torch.randn_like(x)
-        sqrt_alpha_bar = torch.sqrt(self.alpha_bars[t]).view(-1, 1, 1)
-        sqrt_one_minus_alpha_bar = torch.sqrt(1 - self.alpha_bars[t]).view(-1, 1, 1)
-        noisy_x = sqrt_alpha_bar * x + sqrt_one_minus_alpha_bar * noise
-        noisy_coords = sqrt_alpha_bar * coords + sqrt_one_minus_alpha_bar * torch.randn_like(coords)
-        return noisy_x, noisy_coords, noise
-    
+        # t: [batch_size]
+        batch_size = x.size(0)
+        
+        noise_x = torch.randn_like(x)
+        noise_coords = torch.randn_like(coords)
+        
+        sqrt_alpha_bar = torch.sqrt(self.alpha_bars[t]).view(batch_size, 1, 1)
+        sqrt_one_minus_alpha_bar = torch.sqrt(1 - self.alpha_bars[t]).view(batch_size, 1, 1)
+
+        noisy_x = sqrt_alpha_bar * x + sqrt_one_minus_alpha_bar * noise_x
+        noisy_coords = sqrt_alpha_bar * coords + sqrt_one_minus_alpha_bar * noise_coords
+
+        # Объединенный шум для совместимости
+        combined_noise = torch.cat([noise_x, noise_coords], dim=-1)
+
+        return noisy_x, noisy_coords, combined_noise
+
     def sample(self, pocket_x, pocket_coords, num_samples, device='cuda', use_ddim=False, ddim_steps=50):
-        """
-        Генерация молекул с учетом белкового кармана.
-        use_ddim: Использовать DDIM для ускоренного сэмплинга.
-        ddim_steps: Количество шагов для DDIM (меньше num_timesteps).
-        """
-        x = torch.randn(num_samples, self.max_nodes, self.node_dim).to(device)
-        coords = torch.randn(num_samples, self.max_nodes, 3).to(device)
-        pocket_x = pocket_x.to(device)
-        pocket_coords = pocket_coords.to(device)
-        
-        if use_ddim:
-            # DDIM: выбор подмножества шагов
-            step_indices = torch.linspace(0, self.num_timesteps-1, steps=ddim_steps, dtype=torch.long)
-            tau = step_indices.tolist()
-            for i in range(len(tau)-1, -1, -1):
-                t = torch.full((num_samples,), tau[i], dtype=torch.long, device=device)
-                denoised_x, denoised_coords, bond_probs, _, _ = self.forward(
-                    x, coords, pocket_x, pocket_coords, t
-                )
-                
-                # DDIM update
-                alpha_bar_t = self.alpha_bars[t].view(-1, 1, 1)
-                alpha_bar_prev = self.alpha_bars[max(0, t-1)].view(-1, 1, 1) if i > 0 else torch.ones_like(alpha_bar_t)
-                sigma = torch.zeros_like(alpha_bar_t)  # Без стохастической компоненты
-                pred_x0 = (x - torch.sqrt(1 - alpha_bar_t) * denoised_x) / torch.sqrt(alpha_bar_t)
-                x = torch.sqrt(alpha_bar_prev) * pred_x0 + torch.sqrt(1 - alpha_bar_prev - sigma**2) * denoised_x + sigma * torch.randn_like(x)
-                
-                pred_coords0 = (coords - torch.sqrt(1 - alpha_bar_t) * denoised_coords) / torch.sqrt(alpha_bar_t)
-                coords = torch.sqrt(alpha_bar_prev) * pred_coords0 + torch.sqrt(1 - alpha_bar_prev - sigma**2) * denoised_coords + sigma * torch.randn_like(coords)
-        else:
-            # Стандартный DDPM
-            for t in reversed(range(self.num_timesteps)):
-                t_tensor = torch.full((num_samples,), t, dtype=torch.long, device=device)
-                denoised_x, denoised_coords, bond_probs, _, _ = self.forward(
-                    x, coords, pocket_x, pocket_coords, t_tensor
-                )
-                alpha = self.alphas[t]
-                x = (1 / torch.sqrt(alpha)) * (x - (1 - alpha) / torch.sqrt(1 - self.alpha_bars[t]) * denoised_x)
-                coords = (1 / torch.sqrt(alpha)) * (coords - (1 - alpha) / torch.sqrt(1 - self.alpha_bars[t]) * denoised_coords)
-                if t > 0:
-                    x += torch.sqrt(self.betas[t]) * torch.randn_like(x)
-                    coords += torch.sqrt(self.betas[t]) * torch.randn_like(coords)
-        
-        final_bonds = self.bond_predictor(x, coords)
-        return x, coords, final_bonds
+        self.eval()
+        with torch.no_grad():
+            x = torch.randn(num_samples, self.max_nodes, self.node_dim, device=device)
+            coords = torch.randn(num_samples, self.max_nodes, 3, device=device)
+
+            if use_ddim:
+                # DDIM sampling
+                times = torch.linspace(self.num_timesteps - 1, 0, ddim_steps, dtype=torch.long, device=device)
+                for i in range(len(times)):
+                    t = torch.full((num_samples,), times[i], dtype=torch.long, device=device)
+                    # Модель предсказывает исходные x и coords (или шум, но здесь x0)
+                    pred_x0, pred_coords0, _, _, _ = self.forward(x, coords, pocket_x, pocket_coords, t)
+
+                    alpha_bar = self.alpha_bars[times[i]]
+                    alpha_bar_prev = self.alpha_bars[times[i+1]] if i < len(times) - 1 else torch.tensor(1.0, device=device)
+
+                    # Направление к предсказанному x0
+                    x = torch.sqrt(alpha_bar_prev) * pred_x0 + torch.sqrt(1 - alpha_bar_prev) * (x - torch.sqrt(alpha_bar) * pred_x0) / torch.sqrt(1 - alpha_bar)
+                    coords = torch.sqrt(alpha_bar_prev) * pred_coords0 + torch.sqrt(1 - alpha_bar_prev) * (coords - torch.sqrt(alpha_bar) * pred_coords0) / torch.sqrt(1 - alpha_bar)
+            else:
+                # DDPM sampling
+                for t_idx in reversed(range(self.num_timesteps)):
+                    t = torch.full((num_samples,), t_idx, dtype=torch.long, device=device)
+                    pred_x0, pred_coords0, _, _, _ = self.forward(x, coords, pocket_x, pocket_coords, t)
+
+                    # Стандартный шаг DDPM
+                    beta = self.betas[t_idx]
+                    alpha = self.alphas[t_idx]
+                    alpha_bar = self.alpha_bars[t_idx]
+
+                    mean_x = (1 / torch.sqrt(alpha)) * (x - (beta / torch.sqrt(1 - alpha_bar)) * (x - torch.sqrt(alpha_bar) * pred_x0) / torch.sqrt(1 - alpha_bar))
+                    mean_coords = (1 / torch.sqrt(alpha)) * (coords - (beta / torch.sqrt(1 - alpha_bar)) * (coords - torch.sqrt(alpha_bar) * pred_coords0) / torch.sqrt(1 - alpha_bar))
+
+                    if t_idx > 0:
+                        noise_x = torch.randn_like(x)
+                        noise_coords = torch.randn_like(coords)
+                        x = mean_x + torch.sqrt(beta) * noise_x
+                        coords = mean_coords + torch.sqrt(beta) * noise_coords
+                    else:
+                        x = mean_x
+                        coords = mean_coords
+
+            final_bonds = self.bond_predictor(x, coords)
+            return x, coords, final_bonds

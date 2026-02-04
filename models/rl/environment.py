@@ -5,6 +5,7 @@ from .reward import RewardFunction
 from models.uedm.diffusion import UEDM
 from scripts.generate import tensor_to_molecule
 import torch
+import os
 
 class MoleculeEnvironment(gym.Env):
     def __init__(self, config):
@@ -64,7 +65,8 @@ class MoleculeEnvironment(gym.Env):
             self.mol.RemoveAtom(self.mol.GetNumAtoms() - 1)
         elif action == 3 and self.mol.GetNumAtoms() >= 2:
             i, j = np.random.choice(self.mol.GetNumAtoms(), 2, replace=False)
-            self.mol.AddBond(i, j, Chem.BondType.SINGLE)
+            if self.mol.GetBondBetweenAtoms(int(i), int(j)) is None:
+                self.mol.AddBond(int(i), int(j), Chem.BondType.SINGLE)
         elif action == 4 and self.mol.GetNumBonds() > 0:
             bonds = list(self.mol.GetBonds())
             bond = np.random.choice(bonds)

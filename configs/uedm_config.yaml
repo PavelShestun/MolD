@@ -12,7 +12,7 @@ model:
     beta_end: 0.02
     cutoff: 5.0
 training:
-  num_epochs: 10
+  num_epochs: 1
   batch_size: 2
   lr: 0.0001
   save_freq: 5
