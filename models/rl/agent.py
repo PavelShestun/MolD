@@ -1,14 +1,23 @@
-class RLAgent(nn.Module):
-    def __init__(self, config):
-        super(RLAgent, self).__init__()
+from stable_baselines3 import PPO
+
+class RLAgent:
+    def __init__(self, env, config):
         self.config = config
-        # Инициализация PPO-агента (или другого алгоритма)
-        pass
+        # Используем MultiInputPolicy для обработки Dict observation space
+        self.model = PPO(
+            "MultiInputPolicy",
+            env,
+            verbose=1,
+            learning_rate=config.get('lr', 3e-4),
+            gamma=config.get('gamma', 0.99),
+            tensorboard_log="./runs/rl_training"
+        )
 
-    def act(self, state):
-        # Выбор действия для модификации молекулы
-        pass
+    def train(self, total_timesteps=10000):
+        self.model.learn(total_timesteps=total_timesteps)
 
-    def learn(self, experiences):
-        # Обучение агента
-        pass
+    def save(self, path):
+        self.model.save(path)
+
+    def load(self, path, env=None):
+        self.model = PPO.load(path, env=env)

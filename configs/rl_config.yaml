@@ -6,7 +6,7 @@ rl:
   batch_size: 64
   n_epochs: 10
   gamma: 0.99
-  total_timesteps: 10000
+  total_timesteps: 100
   uedm:
     hidden_dim: 128
     num_layers: 5
